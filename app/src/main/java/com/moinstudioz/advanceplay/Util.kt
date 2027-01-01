@@ -48,7 +48,7 @@ object Http {
     /** Downloads use HTTP/1.1 so every segment gets its own TCP connection (real parallel speed). */
     val dl: OkHttpClient = client.newBuilder()
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-        .connectionPool(okhttp3.ConnectionPool(64, 2, TimeUnit.MINUTES))
+        .connectionPool(okhttp3.ConnectionPool(32, 2, TimeUnit.MINUTES))
         .readTimeout(40, TimeUnit.SECONDS).build()
 }
 
@@ -93,8 +93,8 @@ object Prefs {
     fun setDiag(c: Context, v: String) = p(c).edit().putString("diag", v).apply()
     fun playHd(c: Context) = p(c).getBoolean("playhd", false)       // false = smooth streaming
     fun setPlayHd(c: Context, v: Boolean) = p(c).edit().putBoolean("playhd", v).apply()
-    fun maxSpeed(c: Context) = p(c).getBoolean("max", false)
-    fun setMaxSpeed(c: Context, v: Boolean) = p(c).edit().putBoolean("max", v).apply()
+    fun maxSpeed(c: Context) = p(c).getBoolean("max2", true)
+    fun setMaxSpeed(c: Context, v: Boolean) = p(c).edit().putBoolean("max2", v).apply()
     fun layout(c: Context) = p(c).getInt("layout", 0)          // 0 auto, 1 TV layout, 2 normal
     fun setLayout(c: Context, v: Int) = p(c).edit().putInt("layout", v).apply()
     fun setTotal(c: Context, v: Long) = p(c).edit().putLong("total", v).apply()
@@ -110,6 +110,7 @@ object Prefs {
 
 /** Shared download state, read by the UI every second. */
 object DL {
+    @Volatile var cancel = false
     @Volatile var active = false
     @Volatile var title = ""
     @Volatile var pct = 0
@@ -203,7 +204,7 @@ object Usb {
      * [delete] removes a half-finished file. [finish] is called once the download succeeded:
      * only the MediaStore mode uses it (it clears the "pending" flag so the video becomes visible); other modes do nothing.
      */
-    class Out(val pfd: ParcelFileDescriptor, val delete: () -> Unit, val finish: () -> Unit = {}, val uri: Uri? = null)
+    class Out(val pfd: ParcelFileDescriptor, val delete: () -> Unit, val finish: () -> Unit = {})
     class Setup(val ok: Boolean, val msg: String, val needPerm: Boolean = false)
 
     fun appDir(c: Context): File? =
@@ -522,62 +523,21 @@ object Usb {
         return Out(pfd, { file.delete() })
     }
 
-    /** USB drive (MediaStore) mode: removes our file with this name through MediaStore. True when something was deleted. */
-    fun mediaDeleteByName(c: Context, name: String): Boolean {
-        val vol = Prefs.media(c) ?: return false
-        if (Build.VERSION.SDK_INT < 29) return false
-        var n = 0
-        for (coll in listOf(MediaStore.Video.Media.getContentUri(vol), MediaStore.Audio.Media.getContentUri(vol), MediaStore.Files.getContentUri(vol))) {
-            try {
-                n += c.contentResolver.delete(coll, MediaStore.MediaColumns.DISPLAY_NAME + " = ? AND " + MediaStore.MediaColumns.DATA + " LIKE ?",
-                    arrayOf(name, "%/AdvancePlay/%"))
-            } catch (_: Exception) {}
-        }
-        return n > 0
-    }
-
     private fun isAudioName(n: String) = n.substringAfterLast('.', "").lowercase() == "m4a"
 
     /**
      * MediaStore mode: creates the file through MediaStore (videos in Movies/AdvancePlay, audio in Music/AdvancePlay)
      * and returns an open file for the download engine. The file stays "pending" (invisible) until finish() is called.
      */
-    /**
-     * Saves any file the user sends to the TV ("Send to TV" page): videos, music, pictures or other files.
-     * Works in all three modes; in USB (MediaStore) mode the file goes into the matching MediaStore folder.
-     */
-    fun openAny(c: Context, name: String, mime: String): Out {
-        check(c)?.let { throw IOException(it) }
-        val med = Prefs.media(c)
-        if (med != null) return openMedia(c, med, name, mime, true)
-        return open(c, name, mime)
-    }
-
-    private fun openMedia(c: Context, vol: String, name: String, mime: String, any: Boolean = false): Out {
+    private fun openMedia(c: Context, vol: String, name: String, mime: String): Out {
         if (Build.VERSION.SDK_INT < 29) throw IOException("USB drive mode needs Android 10 or newer")
         val cr = c.contentResolver
         try {
-            // kind: 0 video, 1 audio, 2 picture, 3 any other file
-            val ext = name.substringAfterLast('.', "").lowercase()
-            val kind = if (!any) (if (isAudioName(name)) 1 else 0) else when (ext) {
-                "mp4", "mkv", "webm", "mov", "avi", "3gp", "ts", "m4v" -> 0
-                "m4a", "mp3", "aac", "wav", "flac", "ogg", "opus" -> 1
-                "jpg", "jpeg", "png", "gif", "webp", "bmp" -> 2
-                else -> 3
-            }
-            val coll = when (kind) {
-                1 -> MediaStore.Audio.Media.getContentUri(vol)
-                2 -> MediaStore.Images.Media.getContentUri(vol)
-                3 -> MediaStore.Downloads.getContentUri(vol)
-                else -> MediaStore.Video.Media.getContentUri(vol)
-            }
-            val rel = when (kind) { 1 -> "Music/AdvancePlay"; 2 -> "Pictures/AdvancePlay"; 3 -> "Download/AdvancePlay"; else -> "Movies/AdvancePlay" }
-            val type = when (kind) {
-                1 -> if (mime.startsWith("audio/")) mime else "audio/mp4"
-                2 -> if (mime.startsWith("image/")) mime else "image/jpeg"
-                3 -> mime.ifBlank { "application/octet-stream" }
-                else -> if (mime.startsWith("video/")) mime else "video/mp4"
-            }
+            val audio = isAudioName(name)
+            val coll = if (audio) MediaStore.Audio.Media.getContentUri(vol) else MediaStore.Video.Media.getContentUri(vol)
+            val rel = if (audio) "Music/AdvancePlay" else "Movies/AdvancePlay"
+            val type = if (audio) (if (mime.startsWith("audio/")) mime else "audio/mp4")
+                       else (if (mime.startsWith("video/")) mime else "video/mp4")
             // remove an older file with the same name first, otherwise Android would call the new one "name (1).mp4"
             try {
                 for (id in mediaFind(c, coll, name, rel, true)) {
@@ -608,8 +568,7 @@ object Usb {
                     // download finished: clear the pending flag so the video shows up in the Library
                     val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                     if (cr.update(uri, done, null, null) <= 0) throw IOException("Could not finish the file on the USB drive")
-                },
-                uri
+                }
             )
         } catch (e: Exception) {
             val m = why(e)
@@ -656,8 +615,8 @@ object Dev {
 
 object Library {
     class Item(val name: String, val uri: Uri, val size: Long, val modified: Long)
-    private val exts = setOf("mp4", "m4a", "mkv", "webm", "ts")
-    /** True for file names the Library shows (mp4, m4a, mkv, webm, ts). */
+    private val exts = setOf("mp4", "m4a", "mkv", "webm")
+    /** True for file names the Library shows (mp4, m4a, mkv, webm). */
     fun ok(n: String?) = n != null && n.substringAfterLast('.', "").lowercase() in exts
 
     fun list(c: Context): List<Item> {
@@ -670,6 +629,13 @@ object Library {
             }
         } else if (media != null) {
             listMedia(c, media, out)
+            val have = out.map { it.name }.toHashSet()
+            Usb.mediaVolumeDir(c, media)?.let { root ->
+                for (rel in listOf("Movies/AdvancePlay", "Music/AdvancePlay")) File(root, rel).listFiles()?.forEach {
+                    if (it.isFile && it.length() > 0 && ok(it.name) && have.add(it.name))
+                        out.add(Item(it.name, Uri.fromFile(it), it.length(), it.lastModified()))
+                }
+            }
         } else {
             Usb.dir(c)?.listFiles()?.forEach {
                 if (it.isFile && ok(it.name)) out.add(Item(it.name, Uri.fromFile(it), it.length(), it.lastModified()))
@@ -678,120 +644,30 @@ object Library {
         return out.sortedByDescending { it.modified }
     }
 
-    private fun countRows(c: Context, coll: Uri): String = try {
-        Usb.mediaQuery(c, coll, arrayOf(MediaStore.MediaColumns._ID), MediaStore.MediaColumns.IS_PENDING + " IN (0,1)", emptyArray<String>(), true)
-            ?.use { it.count.toString() } ?: "none"
-    } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName).take(50) }
-
-    /** What the Library can see, in plain text. Shown on the empty Library screen so that it can be photographed. */
-    fun report(c: Context): String {
-        val sb = StringBuilder()
-        val vol = Prefs.media(c)
-        sb.append("Mode: ").append(if (Prefs.tree(c) != null) "folder picker" else if (vol != null) "USB (MediaStore) $vol" else "direct " + (Usb.dir(c)?.path ?: "none")).append('\n')
-        sb.append("Remembered downloads: ").append(History.libList(c).size).append('\n')
-        if (vol != null && Build.VERSION.SDK_INT >= 29) {
-            sb.append("Drive plugged in: ").append(Usb.mediaAttached(c, vol)).append('\n')
-            sb.append("MediaStore rows - video: ").append(countRows(c, MediaStore.Video.Media.getContentUri(vol)))
-                .append(", audio: ").append(countRows(c, MediaStore.Audio.Media.getContentUri(vol)))
-                .append(", all files: ").append(countRows(c, MediaStore.Files.getContentUri(vol))).append('\n')
-            try {
-                Usb.mediaQuery(c, MediaStore.Files.getContentUri(vol),
-                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.IS_PENDING),
-                    MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?", arrayOf("%"), true, MediaStore.MediaColumns.DATE_ADDED + " DESC")?.use { cu ->
-                    var n = 0
-                    while (cu.moveToNext() && n < 4) {
-                        sb.append(" - ").append((cu.getString(0) ?: "").take(30)).append(" | ").append(cu.getString(1)).append(" | ")
-                            .append(cu.getLong(2)).append(" | pending ").append(cu.getInt(3)).append('\n'); n++
-                    }
-                }
-            } catch (e: Exception) { sb.append("Sample rows failed: ").append((e.message ?: "").take(60)).append('\n') }
-            val root = Usb.mediaVolumeDir(c, vol)
-            val l = if (root != null) File(root, "Movies/AdvancePlay").listFiles() else null
-            sb.append("Folder Movies/AdvancePlay: ").append(if (l == null) "cannot be read" else l.size.toString() + " files").append('\n')
-        }
-        return sb.toString()
-    }
-
-    /**
-     * USB drive (MediaStore) mode: lists our finished videos and audio files. Three sources are combined, because some TVs
-     * do not fill in every MediaStore field: (1) the Video and Audio lists, (2) the "Files" list, (3) the AdvancePlay folders
-     * on the drive itself. A file found by several sources is shown once. If nothing is found, the counts are written to the
-     * Settings screen so they can be photographed.
-     */
+    /** MediaStore mode: lists our finished videos and audio files (not the ones still downloading) on the USB volume. */
     private fun listMedia(c: Context, vol: String, out: MutableList<Item>) {
-        val byName = LinkedHashMap<String, Item>()
-        fun put(n: String, uri: Uri, size: Long, mod: Long) {
-            val k = n.lowercase()
-            val old = byName[k]
-            if (old == null) byName[k] = Item(n, uri, size, mod)
-            else if (old.size <= 0L || old.modified <= 0L)          // keep the first link, but fill in missing size / date
-                byName[k] = Item(old.name, old.uri, if (old.size > 0L) old.size else size, if (old.modified > 0L) old.modified else mod)
-        }
-        var nStore = 0; var nFiles = 0; var nFolder = 0; var nRec = 0; var nNames = 0
-        var problem: String? = null
-        // 0) files this app saved: their exact links were remembered when the download finished
-        for (r in History.libList(c)) {
-            // always listed (the exact link was saved when the download finished); a missing file shows an error when played
-            try { put(r.name, Uri.parse(r.uri), r.size, r.at); nRec++ } catch (_: Exception) {}
-        }
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                val proj = arrayOf(
-                    MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
-                    MediaStore.MediaColumns.DATE_MODIFIED
-                )
-                val sel = "(" + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? OR " + MediaStore.MediaColumns.DATA + " LIKE ?) AND " +
-                    MediaStore.MediaColumns.IS_PENDING + " = 0"
-                val sets = listOf(
-                    Triple(MediaStore.Video.Media.getContentUri(vol), "Movies/AdvancePlay", 0),
-                    Triple(MediaStore.Audio.Media.getContentUri(vol), "Music/AdvancePlay", 0),
-                    Triple(MediaStore.Files.getContentUri(vol), "%AdvancePlay", 1)
-                )
-                for ((coll, rel, kind) in sets) {
-                    try {
-                        Usb.mediaQuery(c, coll, proj, sel, arrayOf("$rel%", "%/AdvancePlay/%"))?.use { cu ->
-                            while (cu.moveToNext()) {
-                                val name = cu.getString(1)
-                                if (!ok(name)) continue
-                                put(name, ContentUris.withAppendedId(coll, cu.getLong(0)), cu.getLong(2), cu.getLong(3) * 1000)
-                                if (kind == 0) nStore++ else nFiles++
-                            }
-                        }
-                    } catch (e: Exception) { problem = (e.message ?: e.javaClass.simpleName).take(120) }
-                }
-            } catch (e: Exception) { problem = (e.message ?: e.javaClass.simpleName).take(120) }
-        }
-        // 4) names remembered as downloaded: look each one up by name only (works even when MediaStore has no folder path for it)
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                val colls = listOf(MediaStore.Video.Media.getContentUri(vol), MediaStore.Audio.Media.getContentUri(vol))
-                val nameProj = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
-                val nameSel = MediaStore.MediaColumns.DISPLAY_NAME + " = ? AND " + MediaStore.MediaColumns.IS_PENDING + " = 0"
-                for (fn in History.downloadedFiles(c).take(60)) {
-                    if (byName.containsKey(fn.lowercase()) || !ok(fn)) continue
-                    for (coll in colls) {
-                        var hit = false
-                        Usb.mediaQuery(c, coll, nameProj, nameSel, arrayOf(fn))?.use { cu ->
-                            if (cu.moveToFirst()) { put(fn, ContentUris.withAppendedId(coll, cu.getLong(0)), cu.getLong(1), cu.getLong(2) * 1000); hit = true }
-                        }
-                        if (hit) { nNames++; break }
-                    }
-                }
-            } catch (e: Exception) { problem = (e.message ?: e.javaClass.simpleName).take(120) }
-        }
+        if (Build.VERSION.SDK_INT < 29) return
         try {
-            val root = Usb.mediaVolumeDir(c, vol)
-            if (root != null) for (rel in listOf("Movies/AdvancePlay", "Music/AdvancePlay")) {
-                File(root, rel).listFiles()?.forEach { f ->
-                    if (f.isFile && !f.name.startsWith(".") && ok(f.name)) { put(f.name, Uri.fromFile(f), f.length(), f.lastModified()); nFolder++ }
+            val sets = listOf(
+                MediaStore.Video.Media.getContentUri(vol) to "Movies/AdvancePlay",
+                MediaStore.Audio.Media.getContentUri(vol) to "Music/AdvancePlay"
+            )
+            val proj = arrayOf(
+                MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.RELATIVE_PATH
+            )
+            val sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.IS_PENDING + " = 0"
+            for ((coll, rel) in sets) {
+                Usb.mediaQuery(c, coll, proj, sel, arrayOf("$rel%"))?.use { cu ->
+                    while (cu.moveToNext()) {
+                        val name = cu.getString(1)
+                        if (ok(name)) out.add(Item(name, ContentUris.withAppendedId(coll, cu.getLong(0)), cu.getLong(2), cu.getLong(3) * 1000))
+                    }
                 }
             }
-        } catch (_: Exception) {}
-        out.addAll(byName.values)
-        val d = Prefs.diag(c)
-        if (out.isEmpty()) Prefs.setDiag(c, "Library found nothing on the USB drive.\nRemembered: $nRec, by name: $nNames, MediaStore videos/audio: $nStore, files list: $nFiles, folder: $nFolder" +
-            (if (problem != null) "\nError: $problem" else ""))
-        else if (d.startsWith("Library found nothing")) Prefs.setDiag(c, "")
+        } catch (e: Exception) {
+            Prefs.setDiag(c, "Cannot list the videos on the USB drive:\n" + (e.message ?: e.javaClass.simpleName).take(160))
+        }
     }
 }
 
@@ -805,9 +681,8 @@ object Backup {
             val ts = System.currentTimeMillis()
             val txt = JSONObject().apply {
                 put("total", Prefs.total(c)); put("cap", Prefs.cap(c)); put("quality", Prefs.quality(c))
-                put("max", Prefs.maxSpeed(c)); put("layout", Prefs.layout(c)); put("lastDone", Prefs.lastDone(c))
+                put("max2", Prefs.maxSpeed(c)); put("layout", Prefs.layout(c)); put("lastDone", Prefs.lastDone(c))
                 put("updated", ts)
-                put("history", History.export(c)); put("recent", Recents.export(c))   // downloaded / watched videos and recent searches
             }.toString()
             val tree = Prefs.tree(c)
             if (tree != null) {
@@ -899,10 +774,9 @@ object Backup {
             Prefs.setTotal(c, maxOf(Prefs.total(c), j.optLong("total", 0)))
             if (j.optLong("cap", 0) > Prefs.cap(c)) Prefs.setCap(c, j.optLong("cap"))
             Prefs.setQuality(c, j.optInt("quality", 0))
-            Prefs.setMaxSpeed(c, j.optBoolean("max", false))
+            Prefs.setMaxSpeed(c, j.optBoolean("max2", true))
             Prefs.setLayout(c, j.optInt("layout", 0))
             if (Prefs.lastDone(c).isEmpty()) Prefs.setLastDone(c, j.optString("lastDone", ""))
-            History.import(c, j.optJSONObject("history")); Recents.import(c, j.optJSONArray("recent"))
             Prefs.setBkTs(c, ts)
             Throttle.maxSpeed = Prefs.maxSpeed(c)
             return true
