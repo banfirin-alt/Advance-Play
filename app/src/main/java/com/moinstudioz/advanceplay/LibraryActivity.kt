@@ -137,7 +137,7 @@ class LibraryActivity : ComponentActivity() {
 
     override fun onResume() { super.onResume(); seen = DL.doneSeq; reload(); h.post(tick) }
     override fun onPause() { super.onPause(); h.removeCallbacks(tick) }
-    override fun onRequestPermissionsResult(r: Int, p: Array<String>, g: IntArray) {
+    override fun onRequestPermissionsResult(r: Int, p: Array<out String>, g: IntArray) {
         super.onRequestPermissionsResult(r, p, g); reload()
     }
 
