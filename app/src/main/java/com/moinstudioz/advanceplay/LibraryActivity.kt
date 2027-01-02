@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -13,6 +14,7 @@ import android.text.TextUtils
 import android.text.format.Formatter
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
@@ -39,6 +41,10 @@ class LibraryActivity : ComponentActivity() {
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density + .5f).toInt()
+    private fun clock(ms: Long): String {
+        val t = ms / 1000
+        return if (t >= 3600) String.format("%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60) else String.format("%d:%02d", t / 60, t % 60)
+    }
     private fun shape(fill: Int, stroke: Int, w: Int) = GradientDrawable().apply {
         cornerRadius = dp(22).toFloat(); setColor(fill); setStroke(dp(w), stroke)
     }
@@ -59,24 +65,36 @@ class LibraryActivity : ComponentActivity() {
                 }
                 setOnClickListener {
                     startActivity(Intent(this@LibraryActivity, PlayerActivity::class.java)
-                        .putExtra("uri", v.uri.toString()).putExtra("name", v.name))
+                        .putExtra("uri", v.uri.toString()).putExtra("name", v.name).putExtra("fkey", v.name))
                 }
-                setOnLongClickListener { options(v); true }
+                setOnLongClickListener { confirmDelete(v); true }
             }
-            val ic = ImageView(this@LibraryActivity).apply {
-                setImageResource(R.drawable.ic_play); imageTintList = ColorStateList.valueOf(Color.WHITE)
-                setPadding(dp(10), dp(10), dp(10), dp(10))
-                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF2A2A2A.toInt()) }
+            // picture of the video (a play symbol shows until the picture is ready, and for music)
+            val thumbBox = FrameLayout(this@LibraryActivity).apply {
+                setBackgroundColor(0xFF222222.toInt())
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, o: Outline) { o.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat()) }
+                }
             }
-            row.addView(ic, dp(48), dp(48))
+            thumbBox.addView(ImageView(this@LibraryActivity).apply {
+                setImageResource(R.drawable.ic_play); imageTintList = ColorStateList.valueOf(Color.WHITE); alpha = 0.6f
+            }, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+            val thumb = ImageView(this@LibraryActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+            thumbBox.addView(thumb, FrameLayout.LayoutParams(MATCH, MATCH))
+            LocalThumbs.load(this@LibraryActivity, v, thumb)
+            row.addView(thumbBox, dp(128), dp(72))
             val col = LinearLayout(this@LibraryActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
             col.addView(TextView(this@LibraryActivity).apply {
                 text = v.name.substringBeforeLast('.'); setTextColor(Color.WHITE); textSize = 16f
                 typeface = Typeface.DEFAULT_BOLD; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
             })
             col.addView(TextView(this@LibraryActivity).apply {
+                val resume = Prefs.pos(this@LibraryActivity, v.name)
+                val tag = if (History.isWatched(this@LibraryActivity, "f:" + v.name)) "  \u00B7  \u2714 Watched"
+                          else if (resume > 5000) "  \u00B7  Resume " + clock(resume) else ""
                 text = Formatter.formatFileSize(this@LibraryActivity, v.size) + "  \u00B7  " +
-                    DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(v.modified))
+                    DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(v.modified)) + tag
                 setTextColor(0xFF9A9A9A.toInt()); textSize = 12f
             })
             row.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
@@ -99,11 +117,6 @@ class LibraryActivity : ComponentActivity() {
             setPadding(dp(20), dp(18), dp(20), dp(10)); text = "Library"
         }
         col.addView(head, MATCH, WRAP)
-        val bar = LinearLayout(this).apply { setPadding(dp(14), 0, dp(14), dp(8)) }
-        bar.addView(android.widget.Button(this).apply { text = "Paste link"; setOnClickListener { pasteLink() } })
-        cancelBtn = android.widget.Button(this).apply { setOnClickListener { cancelDialog() } }
-        bar.addView(cancelBtn)
-        col.addView(bar, MATCH, WRAP)
         list = ListView(this).apply {
             divider = null; dividerHeight = dp(10); setPadding(dp(14), dp(4), dp(14), dp(14)); clipToPadding = false
             itemsCanFocus = true; adapter = this@LibraryActivity.adapter; selector = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
@@ -115,97 +128,19 @@ class LibraryActivity : ComponentActivity() {
         }
         root.addView(col, MATCH, MATCH)
         root.addView(empty, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER))
-        setContentView(root)
-        val perms = if (android.os.Build.VERSION.SDK_INT >= 33)
-            arrayOf("android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_AUDIO")
-        else arrayOf("android.permission.READ_EXTERNAL_STORAGE")
-        if (perms.any { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED })
-            requestPermissions(perms, 1)
+        setContentView(root); Fx.install(this)
     }
 
-    private lateinit var cancelBtn: android.widget.Button
-    private var seen = 0
-    private val h = android.os.Handler(android.os.Looper.getMainLooper())
-    private val tick = object : Runnable {
-        override fun run() {
-            cancelBtn.visibility = if (DL.active) View.VISIBLE else View.GONE
-            cancelBtn.text = "Cancel download (${DL.pct}%)"
-            if (seen != DL.doneSeq) { seen = DL.doneSeq; reload() }
-            h.postDelayed(this, 1000)
-        }
-    }
-
-    override fun onResume() { super.onResume(); seen = DL.doneSeq; reload(); h.post(tick) }
-    override fun onPause() { super.onPause(); h.removeCallbacks(tick) }
-    override fun onRequestPermissionsResult(r: Int, p: Array<out String>, g: IntArray) {
-        super.onRequestPermissionsResult(r, p, g); reload()
-    }
-
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
-
-    private fun cancelDialog() {
-        fun send(a: String) { startService(Intent(this, DownloadService::class.java).setAction(a)) }
-        AlertDialog.Builder(this).setTitle("Cancel download?").setMessage(DL.title)
-            .setPositiveButton("Cancel this") { _, _ -> send("cancel") }
-            .setNeutralButton("Cancel all") { _, _ -> send("cancelAll") }
-            .setNegativeButton("Keep", null).show()
-    }
-
-    private fun pasteLink() {
-        val et = android.widget.EditText(this).apply { hint = "YouTube, Facebook or Instagram link"; setSingleLine(true) }
-        val clip = getSystemService(android.content.ClipboardManager::class.java).primaryClip
-        et.setText(clip?.getItemAt(0)?.text ?: "")
-        AlertDialog.Builder(this).setTitle("Download a link").setView(et)
-            .setPositiveButton("Download") { _, _ ->
-                toast(Dl.enqueue(this, et.text.toString().trim()) ?: "Added to download queue")
-            }.setNegativeButton("Close", null).show()
-    }
-
-    private fun options(v: Library.Item) {
-        val names = if (Dev.isTv(this)) arrayOf("Delete") else arrayOf("Save to Gallery", "Delete")
-        AlertDialog.Builder(this).setTitle(v.name).setItems(names) { _, i ->
-            if (names[i] == "Delete") confirmDelete(v) else toGallery(v)
-        }.show()
-    }
-
-    /** Phone only: copies the video from the card into the phone's own gallery. */
-    private fun toGallery(v: Library.Item) {
-        if (android.os.Build.VERSION.SDK_INT < 29) { toast("Needs Android 10 or newer"); return }
-        toast("Saving to Gallery...")
-        val app = applicationContext
-        Thread {
-            val cr = app.contentResolver
-            var dest: android.net.Uri? = null
-            val msg = try {
-                val audio = v.name.endsWith(".m4a", true)
-                val M = android.provider.MediaStore.MediaColumns.DISPLAY_NAME
-                val values = android.content.ContentValues().apply {
-                    put(M, v.name)
-                    put("mime_type", if (audio) "audio/mp4" else "video/mp4")
-                    put("relative_path", if (audio) "Music/AdvancePlay" else "Movies/AdvancePlay")
-                    put("is_pending", 1)
-                }
-                val vol = android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY
-                val coll = if (audio) android.provider.MediaStore.Audio.Media.getContentUri(vol)
-                           else android.provider.MediaStore.Video.Media.getContentUri(vol)
-                dest = cr.insert(coll, values) ?: throw java.io.IOException("could not create file")
-                cr.openInputStream(v.uri)!!.use { i -> cr.openOutputStream(dest!!)!!.use { o -> i.copyTo(o, 1 shl 20) } }
-                cr.update(dest!!, android.content.ContentValues().apply { put("is_pending", 0) }, null, null)
-                "Saved to Gallery"
-            } catch (e: Exception) {
-                dest?.let { runCatching { cr.delete(it, null, null) } }
-                "Could not save: ${e.message}"
-            }
-            runOnUiThread { toast(msg) }
-        }.start()
-    }
+    override fun onResume() { super.onResume(); reload() }
 
     private fun reload() {
         Thread {
             val l = try { Library.list(this) } catch (e: Exception) { emptyList() }
+            // an empty Library explains what it can see, so that one photo shows what is wrong
+            val rep = if (l.isEmpty()) try { Library.report(this) } catch (e: Exception) { "Report failed: " + (e.message ?: "") } else ""
             runOnUiThread {
+                if (l.isEmpty()) empty.text = "No videos yet.\nDownloaded videos appear here.\n\n" + rep
                 items.clear(); items.addAll(l); adapter.notifyDataSetChanged()
-                if (l.isNotEmpty() && currentFocus == null) list.post { list.getChildAt(0)?.requestFocus() }
                 val total = l.sumOf { it.size }
                 head.text = "Library  \u00B7  ${l.size} video" + (if (l.size == 1) "" else "s") +
                     (if (l.isNotEmpty()) "  \u00B7  " + Formatter.formatFileSize(this, total) else "")
@@ -221,10 +156,14 @@ class LibraryActivity : ComponentActivity() {
                     val media = Prefs.media(this) != null      // USB drive (MediaStore) mode
                     var problem: String? = null
                     try {
-                        if (v.uri.scheme == "file") File(v.uri.path!!).delete()
+                        if (v.uri.scheme == "file") {
+                            // a file found in the folder: if the TV refuses a plain delete, ask MediaStore to remove it
+                            if (!File(v.uri.path!!).delete() && media && !Usb.mediaDeleteByName(this, v.name)) problem = "Could not delete this video"
+                        }
                         else if (media) {
                             // MediaStore mode: delete the row, Android deletes the file on the USB too
-                            if (contentResolver.delete(v.uri, null, null) <= 0) problem = "Could not delete this video"
+                            // a video that is already gone from the drive is simply removed from the list
+                        contentResolver.delete(v.uri, null, null)
                         }
                         else DocumentsContract.deleteDocument(contentResolver, v.uri)
                     } catch (e: SecurityException) {
@@ -233,6 +172,7 @@ class LibraryActivity : ComponentActivity() {
                     } catch (e: Exception) {
                         if (media) problem = "Could not delete: " + (e.message ?: e.javaClass.simpleName).take(80)
                     }
+                    if (problem == null) History.forgetFile(this, v.name)
                     val msg: String? = problem
                     runOnUiThread {
                         if (msg != null) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()

@@ -157,7 +157,7 @@ class SettingsActivity : ComponentActivity() {
         add(pill("Close", Color.WHITE, Color.WHITE) { finish() })
         add(TextView(this).apply { text = "Advance Play\nCreated By Moin Studioz"; setTextColor(Color.WHITE); alpha = .7f; textSize = 12f })
         scroll.addView(col); root.addView(scroll, MATCH, MATCH)
-        setContentView(root)
+        setContentView(root); Fx.install(this)
         bUsb.requestFocus()
     }
 

@@ -13,6 +13,8 @@ import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import org.json.JSONObject
+import org.json.JSONTokener
 import android.os.Looper
 import android.os.SystemClock
 import android.text.format.Formatter
@@ -90,6 +92,7 @@ class MainActivity : ComponentActivity() {
     private var backHeld = false
     private var ticks = 0
     private val h = Handler(Looper.getMainLooper())
+    private var splash: SplashView? = null          // the Moin Studioz intro video that covers the screen at start
 
     private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -130,6 +133,13 @@ class MainActivity : ComponentActivity() {
     // ---------- life cycle ----------
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        // On a TV the fast native home (no account needed) opens by default.
+        // The YouTube web page opens only when it is chosen on purpose (Apps list, or the Settings switch "TV home screen").
+        if (tv && Prefs.tvHome(this) == 0 && intent?.action != Intent.ACTION_SEND && !intent.getBooleanExtra("web", false)) {
+            startActivity(Intent(this, BrowseActivity::class.java))
+            finish()
+            return
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (DL.lastDone.isEmpty()) DL.lastDone = Prefs.lastDone(this)
         Throttle.maxSpeed = Prefs.maxSpeed(this)
@@ -154,7 +164,7 @@ class MainActivity : ComponentActivity() {
         loadStart()
         resumeUnfinished()
         if (tv) toast("Hold BACK or press MENU for the Advance Play menu")
-        h.post(tick); h.post(probe)
+        h.post(tick); h.post(probe); h.postDelayed(watchPoll, 8000)
         Thread { Usb.autoSetup(this); UsbState.refresh(this, true); Backup.save(this) }.start()   // find USB again + refresh backup on every start
     }
 
@@ -250,6 +260,7 @@ class MainActivity : ComponentActivity() {
         item(R.drawable.ic_home, "Home", Color.WHITE) { web.loadUrl(home()) }
         item(R.drawable.ic_library, "Library", Color.WHITE) { startActivity(Intent(this, LibraryActivity::class.java)) }
         item(R.drawable.ic_download, "Download", Color.WHITE) { downloadCurrent() }
+        item(R.drawable.ic_apps, "Apps", Color.WHITE) { WebSites.showMenu(this, false) }
         item(R.drawable.ic_moon, "Background", Color.WHITE) { enterBlack() }
         item(R.drawable.ic_settings, "Settings", RED) { openSettings() }
         return n
@@ -281,6 +292,7 @@ class MainActivity : ComponentActivity() {
                 override fun onPageFinished(v: WebView, url: String?) {
                     errRetry = 0; swipe.isRefreshing = false
                     CookieManager.getInstance().flush()
+                    splash?.contentReady()          // first page is there: the intro may fade out once its video has finished
                 }
                 override fun onReceivedError(v: WebView, r: WebResourceRequest, e: WebResourceError) {
                     if (!r.isForMainFrame) return
@@ -406,6 +418,11 @@ class MainActivity : ComponentActivity() {
             setOnLongClickListener { exitBlack(); true }
         }
         root.addView(black, MATCH, MATCH)
+
+        // Moin Studioz intro video: plays once when the app starts, on top of everything
+        splash = Splash.create(this)
+        splash?.let { root.addView(it, MATCH, MATCH) }
+        h.postDelayed({ splash?.contentReady() }, 15000)      // if the page is very slow, do not keep the intro waiting
     }
 
     // ---------- background mode ----------
@@ -455,7 +472,7 @@ class MainActivity : ComponentActivity() {
         else idRx.find(u)?.groupValues?.get(1)?.let { "https://www.youtube.com/watch?v=$it" }
 
     private fun enqueue(u: String) {
-        val v = Dl.canonical(u) ?: run { toast("That is not a video link"); return }
+        val v = videoUrl(u) ?: run { toast("That is not a video link"); return }
         UsbState.err?.let { toast(it); openSettings(); return }
         try {
             ContextCompat.startForegroundService(this, Intent(this, DownloadService::class.java).putExtra("url", v))
@@ -493,6 +510,7 @@ class MainActivity : ComponentActivity() {
     private fun toggleMenu() { if (rail?.hasFocus() == true) web.requestFocus() else openMenu() }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        if (Splash.blocks(splash, e)) return true          // the intro video plays to the end
         val k = e.keyCode
         val down = e.action == KeyEvent.ACTION_DOWN
         if (black.visibility == View.VISIBLE) {
@@ -542,10 +560,6 @@ class MainActivity : ComponentActivity() {
             } else if (DL.lastDone.isNotEmpty()) st.append("\u2714 Saved: ").append(DL.lastDone.take(50))
             else st.append(if (tv) "Hold BACK or press MENU for the menu" else "Idle \u00B7 long-press a video to download")
             tStatus.text = st
-            tStatus.isFocusable = DL.active
-            tStatus.setOnClickListener(if (!DL.active) null else android.view.View.OnClickListener {
-                startActivity(Intent(this@MainActivity, LibraryActivity::class.java))
-            })
             bar.progress = if (DL.active) DL.pct else 0
             UsbState.refresh(this@MainActivity)
             val u = UsbState.space
@@ -563,6 +577,34 @@ class MainActivity : ComponentActivity() {
             }
             if (++ticks % 600 == 0) Thread { Backup.save(this@MainActivity) }.start()
             h.postDelayed(this, 1000)
+        }
+    }
+
+    /**
+     * YouTube web page: every 8 seconds ask the page which video is playing and how far it is, and remember it
+     * (this feeds the Watched list; videos played in the web page are not seen by the app's own player).
+     */
+    private val watchPoll = object : Runnable {
+        override fun run() {
+            web.evaluateJavascript(
+                "(function(){var v=document.querySelector('video');if(!v||!isFinite(v.duration)||v.duration<=0)return '';" +
+                "if(document.querySelector('.ad-showing,.ad-interrupting,.ytp-ad-player-overlay'))return '';" +
+                "var u=location.href;var m=u.match(/[?&]v=([A-Za-z0-9_-]{11})/)||u.match(/\\/shorts\\/([A-Za-z0-9_-]{11})/);if(!m)return '';" +
+                "return JSON.stringify({id:m[1],t:document.title,p:Math.floor(v.currentTime*1000),d:Math.floor(v.duration*1000)})})()"
+            ) { res ->
+                try {
+                    val s = JSONTokener(res).nextValue()
+                    if (s is String && s.isNotEmpty()) {
+                        val o = JSONObject(s)
+                        val id = o.getString("id")
+                        var t = o.optString("t").removeSuffix(" - YouTube").trim()
+                        if (t.equals("YouTube", true)) t = ""
+                        History.markWatched(this@MainActivity, id)
+                        History.saveProgress(this@MainActivity, id, t, "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg", o.optLong("p"), o.optLong("d"))
+                    }
+                } catch (_: Exception) {}
+            }
+            h.postDelayed(this, 8000)
         }
     }
 
